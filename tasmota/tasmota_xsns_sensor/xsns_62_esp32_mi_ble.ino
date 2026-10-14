@@ -31,11 +31,11 @@
 #ifdef USE_BLE_ESP32
 
 #ifdef ESP32                       // ESP32 family only. Use define USE_HM10 for ESP8266 support
-#if CONFIG_IDF_TARGET_ESP32 || CONFIG_IDF_TARGET_ESP32C2 || CONFIG_IDF_TARGET_ESP32C3 || CONFIG_IDF_TARGET_ESP32C5 || CONFIG_IDF_TARGET_ESP32C6 || CONFIG_IDF_TARGET_ESP32S3
+#if CONFIG_IDF_TARGET_ESP32 || CONFIG_IDF_TARGET_ESP32C2 || CONFIG_IDF_TARGET_ESP32C3 || CONFIG_IDF_TARGET_ESP32C5 || CONFIG_IDF_TARGET_ESP32C6 || CONFIG_IDF_TARGET_ESP32C61 || CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32S31
 
 #ifdef USE_MI_ESP32
 
-#define MI32_VERSION "v26.9.4"
+#define MI32_VERSION "v26.9.27"
 
 /*********************************************************************************************\
   BLE Xiaomi/Mijia (MI) sensor decoding
@@ -47,6 +47,10 @@
   --------------------------------------------------------------------------------------------
   Version yyyymmdd  Action    Description
   --------------------------------------------------------------------------------------------
+  26.9.27           changed - Add age of battery reading to battery icon
+  26.9.11           changed - Make battery requests independent from M32Period to extend battery life (LYWSD02MMC)
+                              Fix "M32Period 0" and "M32Period 1"
+  -------
   26.9.4            changed - BTHome reset button if datagram received (#25002)
   -------
   26.8.31           changed - display icons instead of data lines. disable by removing #define USE_SENSOR_ICON
@@ -161,6 +165,10 @@ void MI32notifyCB(NimBLERemoteCharacteristic* pRemoteCharacteristic, uint8_t* pD
 #define MI32_BLE_TOPIC "tasmota_ble"
 #endif
 
+#ifndef MI32_BATTERY_PERIOD
+#define MI32_BATTERY_PERIOD 3600
+#endif
+
 ///////////////////////////////////////////////////////////
 
 
@@ -185,6 +193,7 @@ struct {
   } mode;
 
   struct {
+    uint32_t pollSeconds = 0;
     // the slot currently having it's battery read
     // set to 0 to start a battery read cycle
     uint8_t slot = 255;
@@ -451,6 +460,8 @@ struct mi_sensor_t{
   int16_t Btn; // moved so we can initialise to -1
   int16_t flooding;
 
+  uint8_t bat;
+  uint32_t batLastSeen;
   uint32_t lastTime;
   uint32_t lux;
   int count;
@@ -470,9 +481,6 @@ struct mi_sensor_t{
       uint16_t events; //"alarms" since boot
       uint32_t NMT;    // no motion time in seconds for the MJYD2S
     };
-  };
-  union {
-      uint8_t bat; // many values seem to be hard-coded garbage (LYWSD0x, GCD1)
   };
   union {
     struct {
@@ -657,6 +665,15 @@ enum MI32_MI_OP_TYPES {
   OP_READ_HT_LY = 5,
 };
 
+constexpr const char* const MiOperations[] = {
+  "TIME_WRITE",
+  "BATT_READ",
+  "UNIT_WRITE",
+  "UNIT_READ",
+  "UNIT_TOGGLE",
+  "READ_HT_LY"
+};
+
 enum MI32_MI_KEY_REQ {
   KEY_REQUIREMENT_UNKNOWN = 0, // we don't know if a key is needed
   KEY_NOT_REQUIRED = 1, // we got an unencrypted payload
@@ -810,6 +827,8 @@ int genericBatReadFn(int slot){
 
   switch(MIBLEsensors[slot].type) {
     // these use notify for battery read, and it comes in the temp packet
+    case MI_LYWSD02MMC:
+    case MI_LYWSD02MMC2:
     case MI_LYWSD03MMC:
       res = MI32Operation(slot, OP_BATT_READ, LYWSD03_Svc, nullptr, LYWSD03_BattNotifyChar);
       break;
@@ -856,13 +875,11 @@ int genericSensorReadFn(int slot, int force){
       if (MIBLEsensors[slot].needkey == KEY_REQUIRED_AND_FOUND) return -2;
       res = MI32Operation(slot, OP_READ_HT_LY, LYWSD02_Svc, nullptr, LYWSD02_BattNotifyChar);
       break;*/
-    case MI_LYWSD03MMC:
-      // don't read if key present and we've decoded at least one advert
-      if ((MIBLEsensors[slot].needkey == KEY_NOT_REQUIRED || MIBLEsensors[slot].needkey == KEY_REQUIRED_AND_FOUND) && !force) return -2;
-      res = MI32Operation(slot, OP_READ_HT_LY, LYWSD03_Svc, nullptr, LYWSD03_BattNotifyChar);
-      break;
     case MI_LYWSD02MMC:
     case MI_LYWSD02MMC2:
+    case MI_LYWSD03MMC:
+      // don't read if key present and we've decoded at least one advert and battery value is present
+      if ((MIBLEsensors[slot].needkey == KEY_NOT_REQUIRED || MIBLEsensors[slot].needkey == KEY_REQUIRED_AND_FOUND) && MIBLEsensors[slot].bat && !force) return -2;
       res = MI32Operation(slot, OP_READ_HT_LY, LYWSD03_Svc, nullptr, LYWSD03_BattNotifyChar);
       break;
     case MI_MHOC401:
@@ -940,6 +957,7 @@ int readOneBat(){
   if (res < 0){
     MI32.batteryreader.slot++;
     if (MI32.batteryreader.slot >= MIBLEsensors.size()){
+      MI32.batteryreader.pollSeconds = 0;
       AddLog(BLE_ESP32::BLELogLevel[LOG_LEVEL_INFO], PSTR("M32: Batt loop complete at %d"), MI32.batteryreader.slot);
     }
     return 0;
@@ -956,6 +974,7 @@ int readOneBat(){
   // this is cleared in the response callback.
   MI32.batteryreader.active = 1;
   if (MI32.batteryreader.slot >= MIBLEsensors.size()){
+    MI32.batteryreader.pollSeconds = 0;
     AddLog(BLE_ESP32::BLELogLevel[LOG_LEVEL_INFO], PSTR("M32: Batt loop will complete at %d"), MI32.batteryreader.slot);
   }
   // started one
@@ -974,6 +993,8 @@ int genericUnitWriteFn(int slot, int unit){
   uint8_t writeData[1];
   writeData[0] = unit;
   switch (MIBLEsensors[slot].type){
+    case MI_LYWSD02MMC:
+    case MI_LYWSD02MMC2:
     case MI_LYWSD02:
       res = MI32Operation(slot, op, LYWSD02_Svc, LYWSD02_UnitChar, nullptr, writeData, 1);
       break;
@@ -992,6 +1013,8 @@ int genericUnitWriteFn(int slot, int unit){
 int genericUnitReadFn(int slot){
   int res = 0;
   switch (MIBLEsensors[slot].type){
+    case MI_LYWSD02MMC:
+    case MI_LYWSD02MMC2:
     case MI_LYWSD02:
       res = MI32Operation(slot, OP_UNIT_READ, LYWSD02_Svc, LYWSD02_UnitChar);
       break;
@@ -1061,7 +1084,7 @@ int genericOpCompleteFn(BLE_ESP32::generic_sensor_t *op){
   }
 
   if (op->state <= GEN_STATE_FAILED){
-    AddLog(LOG_LEVEL_ERROR, PSTR("M32: %s: Operation failed %d"), slotMAC, op->state);
+    AddLog(LOG_LEVEL_ERROR, "M32: %s: Operation \"%s\" failed - State: %s (%d)", slotMAC, MiOperations[opType], BLE_ESP32::getStateString(op->state), op->state);
     fail = true;
   }
 
@@ -1081,7 +1104,7 @@ int genericOpCompleteFn(BLE_ESP32::generic_sensor_t *op){
 
   switch(opType){
     case OP_TIME_WRITE:
-      AddLog(LOG_LEVEL_DEBUG, PSTR("M32: %s: Time write complete"), slotMAC);
+      AddLog(LOG_LEVEL_INFO, "M32: %s: Time write complete", slotMAC);
       return 0; // nothing to do
     case OP_BATT_READ:{
       uint8_t *data = nullptr;
@@ -1609,6 +1632,7 @@ uint32_t MIBLEgetSensorSlot(const uint8_t *mac, uint16_t _type, uint8_t counter,
   _newSensor.temp = NAN;
   _newSensor.needkey = KEY_REQUIREMENT_UNKNOWN;
   _newSensor.bat = 0x00;
+  _newSensor.batLastSeen = 0;
   _newSensor.RSSI = 0xffff;
   _newSensor.lux = 0x00ffffff;
   _newSensor.light = -1;
@@ -1765,6 +1789,7 @@ int MIParseBatt(int slot, uint8_t *data, int len){
 
   if ((value != 0) && (value < 101)){
     MIBLEsensors[slot].bat = value;
+    MIBLEsensors[slot].batLastSeen = Rtc.local_time;
     if(MIBLEsensors[slot].type==MI_FLORA){
       if (len < 7){
         AddLog(LOG_LEVEL_ERROR,PSTR("M32: FLORA: not enough bytes read for firmware?"));
@@ -1818,6 +1843,7 @@ void MI32ParseATCPacket(const uint8_t * _buf, uint32_t length, const uint8_t *ad
         MIBLEsensors[_slot].hum = (float)(ppv_packet->humidity)/100.0f;
         MIBLEsensors[_slot].eventType.tempHum  = 1;
         MIBLEsensors[_slot].bat = ppv_packet->battery_level;
+        MIBLEsensors[_slot].batLastSeen = Rtc.local_time;
         MIBLEsensors[_slot].eventType.bat  = 1;
 
         MIBLEsensors[_slot].Btn = (ppv_packet->flags) & 0x1; // First bit is reed switch status
@@ -1866,6 +1892,7 @@ void MI32ParseATCPacket(const uint8_t * _buf, uint32_t length, const uint8_t *ad
     MIBLEsensors[_slot].hum = (float)_packet->hum;
     MIBLEsensors[_slot].eventType.tempHum  = 1;
     MIBLEsensors[_slot].bat = _packet->batPer;
+    MIBLEsensors[_slot].batLastSeen = Rtc.local_time;
     MIBLEsensors[_slot].eventType.bat  = 1;
 
     if(MI32.option.directBridgeMode) {
@@ -1896,6 +1923,7 @@ void MI32ParseCGDK2Packet(const uint8_t * _buf, uint32_t length, const uint8_t *
           MIBLEsensors[_slot].hum = (float)(cgdk_packet->humidity)/10.0f;
           MIBLEsensors[_slot].eventType.tempHum  = 1;
           MIBLEsensors[_slot].bat = cgdk_packet->battery_level;
+          MIBLEsensors[_slot].batLastSeen = Rtc.local_time;
           MIBLEsensors[_slot].eventType.bat  = 1;
 
           if(MI32.option.directBridgeMode) {
@@ -2257,6 +2285,13 @@ void MI32ParseBTHomePacket(const uint8_t * _buf, uint32_t length, const uint8_t 
     return;
   }
 
+// When using EQ3 driver, do not parse packet here
+#ifdef USE_EQ3_ESP32
+  if (EQ3_ESP32::matchPrefix(mac)) {
+    return;
+  }
+#endif
+
   char log_name[32];
   ext_snprintf_P(log_name, sizeof(log_name),PSTR("BTH: %s:"), MIaddrStr(mac));
 
@@ -2384,6 +2419,7 @@ void MI32ParseBTHomePacket(const uint8_t * _buf, uint32_t length, const uint8_t 
 
       case 0x01: { // Battery (uint8, %)
         MIBLEsensors[_slot].bat = value_uint;
+        MIBLEsensors[_slot].batLastSeen = Rtc.local_time;
         MIBLEsensors[_slot].feature.bat    = 1;
         MIBLEsensors[_slot].eventType.bat  = 1;
       } break;
@@ -2704,6 +2740,7 @@ int MI32parseMiPayload(int _slot, struct mi_beacon_data_t *parsed){
         MIBLEsensors[_slot].bat = 100;
         AddLog(BLE_ESP32::BLELogLevel[LOG_LEVEL_DEBUG_MORE], PSTR("M32: %s: Mode a: bat > 100 (%d)"), MIaddrStr(MIBLEsensors[_slot].MAC), pld->bat);
       }
+      MIBLEsensors[_slot].batLastSeen = Rtc.local_time;
       MIBLEsensors[_slot].eventType.bat  = 1;
       MIBLEsensors[_slot].feature.bat = 1;
       // AddLog(LOG_LEVEL_DEBUG,PSTR("M32: Mode a: U8: %u %%"), _beacon.bat);
@@ -2939,26 +2976,23 @@ void MI32notifyHT_LY(int _slot, char *_buf, int len){
     _tempFloat = (float)(LYWSD0x_HT.temp) / 100.0f;
     if(_tempFloat < 60){
       MIBLEsensors[_slot].temp = _tempFloat;
+      MIBLEsensors[_slot].lastTime = Rtc.local_time;
       AddLog(BLE_ESP32::BLELogLevel[LOG_LEVEL_DEBUG_MORE], PSTR("M32: %s: LYWSD0x Temp updated %1_f"), MIaddrStr(MIBLEsensors[_slot].MAC), &MIBLEsensors[_slot].temp);
         // MIBLEsensors[_slot].showedUp=255; // this sensor is real
     }
     _tempFloat=(float)LYWSD0x_HT.hum;
     if(_tempFloat < 100){
       MIBLEsensors[_slot].hum = _tempFloat;
+      MIBLEsensors[_slot].lastTime = Rtc.local_time;
       AddLog(BLE_ESP32::BLELogLevel[LOG_LEVEL_DEBUG_MORE], PSTR("M32: %s: LYWSD0x Hum updated %1_f"), MIaddrStr(MIBLEsensors[_slot].MAC), &MIBLEsensors[_slot].hum);
     }
     MIBLEsensors[_slot].eventType.tempHum  = 1;
     if (MIBLEsensors[_slot].type == MI_LYWSD02MMC || MIBLEsensors[_slot].type == MI_LYWSD02MMC2 || MIBLEsensors[_slot].type == MI_LYWSD03MMC || MIBLEsensors[_slot].type == MI_MHOC401){
       // ok, so CR2032 is 3.0v, but drops immediately to ~2.9.
       // so we'll go with the 2.1 min, 2.95 max.
-      float minVolts = 2100.0;
-      //float maxVolts = 2950.0;
-      //float range = maxVolts - minVolts;
-      //float divisor = range/100; // = 8.5
-      float percent = (((float)LYWSD0x_HT.volt) - minVolts) / 8.5; //divisor;
-      if (percent > 100) percent = 100;
-
-      MIBLEsensors[_slot].bat = (int)percent;
+      MIBLEsensors[_slot].bat = changeUIntScale(LYWSD0x_HT.volt, 2100, 2950, 0, 100);
+      MIBLEsensors[_slot].batLastSeen = Rtc.local_time;
+      MIBLEsensors[_slot].lastTime = Rtc.local_time;
       AddLog(BLE_ESP32::BLELogLevel[LOG_LEVEL_DEBUG_MORE], PSTR("M32: %s: LYWSD0x Bat updated %d"), MIaddrStr(MIBLEsensors[_slot].MAC), MIBLEsensors[_slot].bat);
       MIBLEsensors[_slot].eventType.bat  = 1;
     }
@@ -3011,6 +3045,13 @@ void MI32EverySecond(bool restart){
     MI32ShowOneMISensor(MI32.option.MQTTType < 2);
   }
 
+  // trigger reading battery every hour, independent of Mi32Period
+  MI32.batteryreader.pollSeconds++;
+  if (MI32.period && MI32.batteryreader.pollSeconds > MI32_BATTERY_PERIOD) {
+    MI32.batteryreader.pollSeconds = 0;
+    MI32.batteryreader.slot = 0;
+  }
+
   // read a battery if
   // MI32.batteryreader.slot < filled and !MI32.batteryreader.active
   readOneBat();
@@ -3020,10 +3061,10 @@ void MI32EverySecond(bool restart){
   // for sensors which need to get data through notify...
   readOneSensor();
 
-  if (MI32.secondsCounter >= MI32.period){
+  if (MI32.period && MI32.secondsCounter >= MI32.period) {
     // only if we finished the last read
-    if (MI32.sensorreader.slot >= MIBLEsensors.size()){
-      AddLog(LOG_LEVEL_DEBUG,PSTR("M32: Kick off readOneSensor"));
+    if (MI32.sensorreader.slot >= MIBLEsensors.size()) {
+      AddLog(LOG_LEVEL_DEBUG, "M32: Kick off readOneSensor");
       // kick off notification sensor reading every period.
       MI32.sensorreader.slot = 0;
       MI32.secondsCounter = 0;
@@ -3031,24 +3072,20 @@ void MI32EverySecond(bool restart){
   }
   MI32.secondsCounter++;
 
-  if (MI32.secondsCounter2 >= MI32.period){
-    if (MI32.mqttCurrentSlot >= MIBLEsensors.size()){
-      AddLog(LOG_LEVEL_DEBUG,PSTR("M32: Kick off tele sending"));
+  if (MI32.period && MI32.secondsCounter2 >= MI32.period) {
+    if (MI32.mqttCurrentSlot >= MIBLEsensors.size()) {
+      AddLog(LOG_LEVEL_DEBUG, "M32: Kick off tele sending");
       MI32.mqttCurrentSlot = 0;
       MI32.secondsCounter2 = 0;
       MI32.mqttCurrentSingleSlot = 0;
     } else {
-      AddLog(LOG_LEVEL_DEBUG,PSTR("M32: Hit tele time, restarted but not finished last - lost from slot %d")+MI32.mqttCurrentSlot);
+      AddLog(LOG_LEVEL_DEBUG, "M32: Hit tele time, restarted but not finished last - lost from slot %d", MI32.mqttCurrentSlot);
       MI32.mqttCurrentSlot = 0;
       MI32.secondsCounter2 = 0;
       MI32.mqttCurrentSingleSlot = 0;
     }
   }
   MI32.secondsCounter2++;
-
-  static uint32_t _counter = MI32.period - 15;
-  static uint32_t _nextSensorSlot = 0;
-  uint32_t _idx = 0;
 
   int numsensors = MIBLEsensors.size();
   for (uint32_t i = 0; i < numsensors; i++) {
@@ -3067,9 +3104,10 @@ void MI32EverySecond(bool restart){
 \*********************************************************************************************/
 
 void CmndMi32Period(void) {
-  if (XdrvMailbox.data_len > 0) {
-    if (1 == XdrvMailbox.payload) {
-      MI32EverySecond(true);
+  if (XdrvMailbox.data_len) {
+    if (XdrvMailbox.payload == 1) {
+      MI32.secondsCounter = MI32.period;
+      MI32.secondsCounter2 = MI32.period;
     } else {
       MI32.period = XdrvMailbox.payload;
     }
@@ -3099,19 +3137,19 @@ void CmndMi32Time(void) {
     if (MIBLEsensors.size() > slot) {
       int res = genericTimeWriteFn(slot);
       if (res > 0){
-        AddLog(BLE_ESP32::BLELogLevel[LOG_LEVEL_DEBUG], PSTR("M32: will set Time"));
-        ResponseCmndNumber(slot);
+        AddLog(BLE_ESP32::BLELogLevel[LOG_LEVEL_DEBUG], "M32: %s: Setting time", MIaddrStr(MIBLEsensors[slot].MAC));
+        ResponseCmndChar(MIaddrStr(MIBLEsensors[slot].MAC));
         return;
       }
       if (res < 0) {
-        AddLog(LOG_LEVEL_ERROR, PSTR("M32: cannot set Time on sensor type"));
+        AddLog(LOG_LEVEL_ERROR, "M32: %s: Cannot set time on sensor type", MIaddrStr(MIBLEsensors[slot].MAC));
       }
       if (res == 0) {
-        AddLog(LOG_LEVEL_ERROR, PSTR("M32: cannot set Time right now"));
+        AddLog(LOG_LEVEL_ERROR, "M32: %s: Cannot set time right now", MIaddrStr(MIBLEsensors[slot].MAC));
       }
     }
   }
-  ResponseCmndChar_P("fail");
+  ResponseCmndFailed();
 }
 
 void CmndMi32Page(void) {
@@ -3134,24 +3172,23 @@ void CmndMi32Unit(void) {
     if (slot < 0) {
       slot = XdrvMailbox.payload;
     }
-
     if (MIBLEsensors.size() > slot) {
       // TOGGLE unit?
       int res = genericUnitWriteFn(slot, -1);
       if (res > 0){
-        AddLog(BLE_ESP32::BLELogLevel[LOG_LEVEL_DEBUG], PSTR("M32: will toggle Unit"));
-        ResponseCmndNumber(slot);
+        AddLog(BLE_ESP32::BLELogLevel[LOG_LEVEL_DEBUG], "M32: %s: will toggle unit", MIaddrStr(MIBLEsensors[slot].MAC));
+        ResponseCmndChar(MIaddrStr(MIBLEsensors[slot].MAC));
         return;
       }
       if (res < 0) {
-        AddLog(LOG_LEVEL_ERROR, PSTR("M32: cannot toggle Unit on sensor type"));
+        AddLog(LOG_LEVEL_ERROR, "M32: %s: cannot toggle unit on sensor type", MIaddrStr(MIBLEsensors[slot].MAC));
       }
       if (res == 0) {
-        AddLog(LOG_LEVEL_ERROR, PSTR("M32: cannot toggle Unit right now"));
+        AddLog(LOG_LEVEL_ERROR, "M32: %s: cannot toggle unit right now", MIaddrStr(MIBLEsensors[slot].MAC));
       }
     }
   }
-  ResponseCmndIdxChar(PSTR("Invalid"));
+  ResponseCmndFailed();
 }
 
 #ifdef USE_MI_DECRYPTION
@@ -4242,18 +4279,14 @@ const char SI_WEB_CSS[] PROGMEM =
   ".itd td:last-child{width:45px}"
   ".itd .bt{margin-right:10px;}" // Margin right should be half of the not-first width
   ".itr{line-height:20px}"
-  // Signal Strength Indicator
-  ".si{display:inline-flex;align-items:flex-end;height:15px;padding:0;"
-  "i{width:3px;margin-right:1px;border-radius:3px;background-color:var(--c_txt)}"
-  ".b0{height:25%%}.b1{height:50%%}.b2{height:75%%}.b3{height:100%%}}.o30{opacity:.3}"
   "</style>"
   "{t}";             // ... and open new table for devices
 
 const char SI_WEB_STATUS_LINE[] PROGMEM =
   "<tr class='itd itr'>"
-  "<td><b title='0x%6_H'>%s</b></td>" // name
+  "<td><b title='%s\n0x%6_H'>%s</b></td>" // name
   "<td>%s</td>" // sbatt (Battery Indicator)
-  "<td><div title='RSSI %s' class='si'>"; // slqi
+  "<td><div title='" D_RSSI " %s' class='si'>"; // slqi
 
 const char SI_WEB_BATTERY[] PROGMEM =
   "<div title='%s%d%%%s'><i class='bt' style='--bl:%dpx;color:#%02x%02x%02x'></i></div>";  // Need div for touch media tooltip to work
@@ -4280,7 +4313,7 @@ const char *MI32DeviceName(char *name, uint32_t name_size, uint32_t index) {
   bool valid_alias = (label && *label);
   if (!valid_alias) {
     const char *typeName = kMI32DeviceType[MIBLEsensors[index].type-1];
-    ext_snprintf_P(name, name_size, PSTR("%s%3_H"), typeName, MIBLEsensors[index].MAC +3);
+    ext_snprintf_P(name, name_size, "%s%c%3_H", typeName, IndexSeparator(), MIBLEsensors[index].MAC +3);
     label = name;
   }
   return label;
@@ -4363,7 +4396,7 @@ void MI32Show(bool json)
 
 #ifdef USE_WEBSERVER
   } else {
-    if (!Settings->flag5.mi32_enable) return;
+    if (!BLE_ESP32::BLEMasterEnable) return;
 
 #ifdef USE_SENSOR_ICON
     if (numsensors > 255) {
@@ -4409,14 +4442,12 @@ void MI32Show(bool json)
         char unit;
         uint32_t color = WebColor(COL_TEXT);    // color of text
         dhm[0] = 0;   // start with empty string
-/*
         if (p->batLastSeen) {
           uint16_t val = SIconvert_seconds_to_dhm(now - p->batLastSeen, &unit, &color, true);
           if (val < 100) {
-            snprintf_P(dhm, sizeof(dhm), PSTR(" (%02d%c)"), val, unit);
+            snprintf(dhm, sizeof(dhm), " (%02u%c)", val, unit);
           }
         }
-*/
         snprintf_P(sbatt, sizeof(sbatt), SI_WEB_BATTERY,
           bv, p->bat, dhm,
           changeUIntScale(p->bat, 0, 100, 0, 14),
@@ -4427,11 +4458,11 @@ void MI32Show(bool json)
       uint32_t rssi_as_quality = WifiGetRssiAsQuality(p->RSSI);
       uint32_t num_bars = changeUIntScale(rssi_as_quality, 0, 100, 0, 4);
       char rssi[16];
-      snprintf_P(rssi, sizeof(rssi), PSTR("%d (%d%%)"), p->RSSI, rssi_as_quality);
+      snprintf(rssi, sizeof(rssi), "%d%% (%d dBm)", rssi_as_quality, p->RSSI);
 
       // New line: Device name, battery state, RSSI and last seen
-      WSContentSend_PD(SI_WEB_STATUS_LINE,
-        p->MAC,
+      WSContentSend_P(SI_WEB_STATUS_LINE,
+        kMI32DeviceType[p->type - 1], p->MAC,
         HtmlEscape(label).c_str(), sbatt, rssi);
 
       for(uint32_t j = 0; j < 4; j++) {
@@ -4450,12 +4481,12 @@ void MI32Show(bool json)
         }
       }
 
-      WSContentSend_PD(SI_WEB_END_STATUS, dhm);
+      WSContentSend_P(SI_WEB_END_STATUS, dhm);
 
 /*
       // Icon test line
       WSContentSend_P(SI_WEB_LINE_START);
-      WSContentSend_PD(PSTR(" 1'&#x1F3C3;' 2'&#x270B;' 3'&#x26C5;' 4'&#x1F680;' 5'&#x1F30A;' 6'&#x2696;' 7'&#x2126;' 8'&#x1FAD8'"));
+      WSContentSend_P(PSTR(" 1'&#x1F3C3;' 2'&#x270B;' 3'&#x26C5;' 4'&#x1F680;' 5'&#x1F30A;' 6'&#x2696;' 7'&#x2126;' 8'&#x1FAD8'"));
       WSContentSend_P(PSTR("{e}"));
 */
       // Optional new line: Sensors
