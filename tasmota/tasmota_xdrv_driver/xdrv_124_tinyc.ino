@@ -2817,7 +2817,10 @@ static const char *TinyCMoveSlot(uint8_t slot_num, bool to_flash) {
   char mname[16];
   if (!TinyCModuleName(path, mname)) return "bad file name";
   if (!plugins.ready) return "no plugin partition";
-  const bool was_running = s && s->running;
+  // A slot whose main() has returned is idle and event driven (callbacks, web handlers, commands): s->running is false for it, but it
+  // is just as alive. `started` is true from TinyCStartVM() until TinyCStopVM(), i.e. exactly "was started and not stopped".
+  // With s->running alone such a program came back loaded but dead after the move (Hans, ESP32-C3, 25.11.2026).
+  const bool was_running = s && (s->running || s->started);
 
   if (to_flash) {
     if (s && s->program_in_flash) return "already in plugin flash";
@@ -2966,6 +2969,38 @@ static bool tc_tcb_meta(FS *fs, const char *path,
   }
   return ok;
 }
+
+#if defined(TC_XTCB)
+// The same TLV records as tc_tcb_meta(), read from a program that lies in memory: the plugin flash copy of a slot. After TinyCToFlash
+// the .tcb file is gone from the file system, and the slot row and the repository's update check need the name and version anyway.
+static bool tc_tcb_meta_mem(const uint8_t *bin, uint32_t size, char *name, size_t nsz, char *ver, size_t vsz) {
+  if (name && nsz) name[0] = 0;
+  if (ver && vsz) ver[0] = 0;
+  if (!bin || size < 40) return false;
+  uint32_t magic = ((uint32_t)TC_READ_BYTE(&bin[0]) << 24) | ((uint32_t)TC_READ_BYTE(&bin[1]) << 16) |
+                   ((uint32_t)TC_READ_BYTE(&bin[2]) << 8) | TC_READ_BYTE(&bin[3]);
+  uint16_t version = (TC_READ_BYTE(&bin[4]) << 8) | TC_READ_BYTE(&bin[5]);
+  uint16_t hsize   = (TC_READ_BYTE(&bin[20]) << 8) | TC_READ_BYTE(&bin[21]);
+  if (magic != TC_MAGIC || version < 6 || hsize <= 40 || hsize > 40 + 512 || hsize > size) return false;
+  bool ok = false;
+  uint16_t mlen = hsize - 40, i = 0;
+  while (i + 2 <= mlen) {
+    uint8_t tag = TC_READ_BYTE(&bin[40 + i]), len = TC_READ_BYTE(&bin[40 + i + 1]);
+    if (i + 2 + len > mlen) break;                 // truncated record: stop, don't guess
+    char *dst = nullptr; size_t dsz = 0;
+    if      (tag == 1) { dst = name; dsz = nsz; }
+    else if (tag == 3) { dst = ver;  dsz = vsz; }
+    if (dst && dsz) {
+      size_t n = (len < dsz - 1) ? len : dsz - 1;
+      for (size_t k = 0; k < n; k++) { dst[k] = (char)TC_READ_BYTE(&bin[40 + i + 2 + k]); }
+      dst[n] = 0;
+      ok = true;
+    }
+    i += 2 + len;
+  }
+  return ok;
+}
+#endif
 
 // A new VERSION of a script usually comes under a new file name (the IDE names a locally loaded file "slot<N>-<name>", so
 // slot0-steuve_v005.tcb -> slot0-steuve_v006.tcb) and with it a new, EMPTY .pvs: every saved setting seems to be gone, and the
@@ -3257,6 +3292,12 @@ static void HandleTinyCPage(void) {
         if (!tc_tcb_meta(ufsp, fname, mname, sizeof(mname), nullptr, 0, mver, sizeof(mver)) && ffsp && ffsp != ufsp) {
           tc_tcb_meta(ffsp, fname, mname, sizeof(mname), nullptr, 0, mver, sizeof(mver));
         }
+#if defined(TC_XTCB)
+        // a program moved to the plugin flash has no file any more: read name and version from the flash copy
+        if (!mname[0] && !mver[0] && s && s->program_in_flash && s->program) {
+          tc_tcb_meta_mem(s->program, s->program_size, mname, sizeof(mname), mver, sizeof(mver));
+        }
+#endif
       }
 #endif
       tc_version_display(mver, vshow, sizeof(vshow));
@@ -3267,13 +3308,31 @@ static void HandleTinyCPage(void) {
         "<span class='tc-info' title='%s'><b>%d</b> %s"),
         fbase, HtmlEscape(String(mver)).c_str(), si, sc, state, fname, si,
         mname[0] ? HtmlEscape(String(mname)).c_str() : fname);
-      if (mver[0]) { WSContentSend_P(PSTR(" <small style='opacity:.7'>%s</small>"), HtmlEscape(String(vshow)).c_str()); }
-      WSContentSend_P(PSTR(" (%dkB, RAM %dkB)"), s ? (int)((s->program_size + 512) / 1024) : 0, (int)((tc_slot_ram(si) + 512) / 1024));   // program size, then the RAM the slot holds
-
       if (s && s->vm.error != 0) {
         WSContentSend_P(PSTR(" <span class='tc-err'>%s</span>"), tc_error_str(s->vm.error));
       }
-      WSContentSend_P(PSTR("</span>"));
+      // Second line, small and grey (idea and patch: Hans, 11.12.2026): version, program size, RAM and
+      // where the program lives. "25.11.26 21:44 · ⚡ 41 kB / RAM 47 kB": the symbol (⚡ plugin flash,
+      // 💾 file system) is a link that moves the program, after a confirm(); it replaces the sixth
+      // button, so the button row stays narrow on a phone.
+      WSContentSend_P(PSTR("<br><small style='opacity:.7'>"));
+      if (mver[0]) { WSContentSend_P(PSTR("%s &middot; "), HtmlEscape(String(vshow)).c_str()); }
+#if defined(TC_XTCB) && defined(USE_UFILESYS)
+      if (s && s->loaded) {
+        bool in_flash = s->program_in_flash;
+        if (plugins.ready) {
+          WSContentSend_P(PSTR("<a href='/tc?slot=%d&cmd=%s' style='text-decoration:none' title='%s' onclick=\"return confirm('%s')\">%s</a> "), si,
+            in_flash ? "tofs" : "toflash",
+            in_flash ? "Runs from the plugin flash" : "Runs from the file system",
+            in_flash ? "Move the program back to the file system?" : "Move the program into the plugin flash? It then runs from there and needs less RAM.",
+            in_flash ? "&#x26A1;" : "&#x1F4BE;");
+        } else {
+          WSContentSend_P(PSTR("<span title='Runs from the file system (no plugin partition)'>&#x1F4BE;</span> "));
+        }
+      }
+#endif
+      WSContentSend_P(PSTR("%d kB / RAM %d kB"), s ? (int)((s->program_size + 512) / 1024) : 0, (int)((tc_slot_ram(si) + 512) / 1024));
+      WSContentSend_P(PSTR("</small></span>"));
 
       // Inline buttons: grey out Run when active, Stop when not active
       WSContentSend_P(PSTR(
@@ -3284,20 +3343,10 @@ static void HandleTinyCPage(void) {
         "<button name='cmd' value='reset' class='button' title='Reset the VM (keeps the program loaded)'>&#x21BB;</button>"
         "<button name='cmd' value='unload' class='button' title='Eject: give the bytecode and the VM RAM back and forget the filename - the slot is empty afterwards'>&#x23CF;</button>"
         "<button name='cmd' value='autoexec' class='button' style='background:%s' title='Auto-execute on boot'>A</button>"
-        "%s"
         "</form></div>"), si,
         active ? "#555" : "#47c266",    // Run: grey when active, green when idle
         active ? "#d43535" : "#555",     // Stop: red when active, grey when idle
-        Tinyc->slot_config[si].autoexec ? "#47c266" : "var(--c_btn)",
-#if defined(TC_XTCB) && defined(USE_UFILESYS)
-        !plugins.ready ? "" :
-        (s && s->program_in_flash)
-          ? "<button name='cmd' value='tofs' class='button' title='Move the program from the plugin flash back to the file system'>&#x1F4BE;</button>"
-          : "<button name='cmd' value='toflash' class='button' title='Move the program into the plugin flash (runs from flash, saves RAM)'>&#x26A1;</button>"
-#else
-        ""
-#endif
-        );
+        Tinyc->slot_config[si].autoexec ? "#47c266" : "var(--c_btn)");   // the move button became the symbol in the second line
 
       // Output log (compact)
       if (s && s->output_len > 0) {
@@ -3681,6 +3730,7 @@ static void HandleTinyCPage(void) {
     " onsubmit=\"var f=this.querySelector('[name=tcb]').files[0];"
     "this.action='/tc_upload?slot='+this.querySelector('[name=uslot]').value"
     "+(this.querySelector('[name=uflash]')?'&flash='+this.querySelector('[name=uflash]').value:'')"
+    "+(this.querySelector('[name=udir]').value?'&dir='+encodeURIComponent(this.querySelector('[name=udir]').value):'')"
     "+(f?'&fsz='+f.size:'')\">"
     "<div style='display:flex;gap:8px;align-items:center'>"
     "<input type='file' name='tcb' accept='.tcb' style='flex:1'>"
@@ -3688,7 +3738,8 @@ static void HandleTinyCPage(void) {
   for (uint8_t i = 0; i < TC_MAX_VMS; i++) {
     WSContentSend_P(PSTR("<option value='%d'>Slot %d</option>"), i, i);
   }
-  WSContentSend_P(PSTR("</select>"));
+  WSContentSend_P(PSTR("</select>"
+    "<input name='udir' placeholder='/ (folder)' title='Folder on the device, e.g. /module. Empty = main folder' style='width:7em'>"));
 #if defined(TC_XTCB)
   // Target of this upload, preselected by the TinyCFlash setting. Plugin flash = runs from flash, saves RAM.
   WSContentSend_P(PSTR("<select name='uflash' style='width:auto' title='Target'>"
@@ -3826,6 +3877,128 @@ static void HandleTinyCPage(void) {
 static bool tc_ext_path_blocked(const char *path, bool read);   // defined below, before HandleTinyCApi
 // Set by HandleTinyCUpload when the file name is longer than a slot can carry; HandleTinyCUploadDone then says why.
 static bool tc_upload_name_error = false;
+// Set when ?dir= was refused (not a plain absolute folder name); HandleTinyCUploadDone then says so.
+static bool tc_upload_dir_error = false;
+
+// ?dir=/module on /tc_upload (15.12.2026, Andreas, HEMS modules): the folder the program is stored in. A plain absolute
+// folder name only: letters, digits and _ - . with '/' between parts; no "..", no part that starts with '.', no empty
+// part, no trailing '/'. Everything else is refused (the slot keeps its program), so the request cannot walk out of the
+// file system or name something hidden. The protected-file list is applied to the full path afterwards.
+static bool tc_upload_dir_valid(const char *d) {
+  if (!d || d[0] != '/') { return false; }
+  size_t n = strlen(d);
+  if (n < 2 || n > 40 || d[n - 1] == '/') { return false; }
+  for (size_t i = 0; i < n; i++) {
+    char c = d[i];
+    if (!(isalnum((unsigned char)c) || c == '_' || c == '-' || c == '.' || c == '/')) { return false; }
+    if (c == '/' && (d[i + 1] == '/' || d[i + 1] == '.')) { return false; }
+  }
+  return true;
+}
+
+// ---- Stable interface for other drivers (15.12.2026, Andreas, HEMS drivers xdrv_129/130) ----
+// A driver that loads, starts and feeds TinyC slots uses these and nothing else from here: the functions below keep
+// their signature and meaning when TinyC is reworked inside; TinyCLoadFile(), TinyCStartVM(), tc_slot_active(), the share
+// table and the slot struct are internal and may change. All return false / 0 for a bad slot number or a missing program.
+//   TinyCDrvLoad(slot, "/module/slot0-v001-kern.tcb")  load a program file into the slot (stops what ran there; no start)
+//   TinyCDrvStart(slot)                                start a loaded slot (main() runs on the slot's task)
+//   TinyCDrvMainDone(slot)                             main() has finished (callback-only slots stay "halted but alive")
+//   TinyCDrvActive(slot)                               slot runs, or is loaded + halted without error (the green dot)
+//   TinyCDrvSaveSettings()                             write /tinyc.cfg (slot file names, autoexec flags)
+//   TinyCShareSetInt(key, v) / TinyCShareGetInt(key, &v)  the share table, same keys as shareSetInt()/shareGetInt() in TinyC
+// Added 16.12.2026 (Andreas, P4 test):
+//   TinyCDrvFile(slot)                                 file name the slot is configured for, "" = none (also for a bad slot); a pointer into
+//                                                      the settings: copy it if you keep it
+//   TinyCDrvAutoexec(slot) / TinyCDrvSetAutoexec(slot, on)  the autoexec flag; the setter changes the settings AND the loaded slot,
+//                                                      write them with TinyCDrvSaveSettings()
+//   TinyCDrvError(slot)                                text of the VM error of the slot, nullptr = no error; valid until the next call
+//   TinyCShareCount() / TinyCShareEntry(i, key, klen, &type, &iv, &fv, str, slen)  walk the whole share table: true = entry i is in use
+//                                                      (type TC_SHARE_TYPE_INT/FLT/STR = 1/2/3), false = empty or the table was busy
+//                                                      for 20 ms; any output pointer may be nullptr
+bool TinyCDrvLoad(uint8_t slot, const char *path) {
+  return Tinyc && path && slot < TC_MAX_VMS && TinyCLoadFile(path, slot);
+}
+bool TinyCDrvStart(uint8_t slot) {
+  return Tinyc && slot < TC_MAX_VMS && Tinyc->slots[slot] && Tinyc->slots[slot]->loaded && TinyCStartVM(Tinyc->slots[slot]);
+}
+bool TinyCDrvMainDone(uint8_t slot) {
+  return Tinyc && slot < TC_MAX_VMS && Tinyc->slots[slot] && Tinyc->slots[slot]->main_done;
+}
+bool TinyCDrvActive(uint8_t slot) {
+  return Tinyc && slot < TC_MAX_VMS && tc_slot_active(Tinyc->slots[slot]);
+}
+void TinyCDrvSaveSettings(void) { TinyCSaveSettings(); }
+const char *TinyCDrvFile(uint8_t slot) {
+  if (!Tinyc || slot >= TC_MAX_VMS) { return ""; }
+  return Tinyc->slot_config[slot].filename;
+}
+bool TinyCDrvAutoexec(uint8_t slot) {
+  return Tinyc && slot < TC_MAX_VMS && Tinyc->slot_config[slot].autoexec;
+}
+void TinyCDrvSetAutoexec(uint8_t slot, bool on) {
+  if (!Tinyc || slot >= TC_MAX_VMS) { return; }
+  Tinyc->slot_config[slot].autoexec = on;
+  if (Tinyc->slots[slot]) { Tinyc->slots[slot]->autoexec = on; }
+}
+const char *TinyCDrvError(uint8_t slot) {
+  if (!Tinyc || slot >= TC_MAX_VMS || !Tinyc->slots[slot]) { return nullptr; }
+  int e = Tinyc->slots[slot]->vm.error;
+  return (e == TC_OK) ? nullptr : tc_error_str(e);
+}
+#ifdef TC_USE_SHARE
+int TinyCShareCount(void) { return TC_SHARE_MAX; }
+bool TinyCShareEntry(int i, char *key, size_t klen, uint8_t *type, int32_t *iv, float *fv, char *str, size_t slen) {
+  if (i < 0 || i >= TC_SHARE_MAX || !tc_share_try_lock_ms(20)) { return false; }
+  bool ok = false;
+  const TcShareEntry &e = tc_share_table[i];
+  if (e.type != TC_SHARE_TYPE_NONE) {
+    ok = true;
+    if (key && klen) { strlcpy(key, e.key, klen); }
+    if (type) { *type = e.type; }
+    if (iv)   { *iv = (e.type == TC_SHARE_TYPE_INT) ? e.v.i : 0; }
+    if (fv)   { *fv = (e.type == TC_SHARE_TYPE_FLT) ? e.v.f : 0.0f; }
+    if (str && slen) { strlcpy(str, (e.type == TC_SHARE_TYPE_STR && e.s) ? e.s : "", slen); }
+  }
+  tc_share_unlock();
+  return ok;
+}
+bool TinyCShareSetInt(const char *key, int32_t value) {
+  if (!key || !*key) { return false; }
+  tc_share_lock();
+  int idx = tc_share_find_or_alloc(key);
+  if (idx >= 0) {
+    tc_share_table[idx].type = TC_SHARE_TYPE_INT;
+    tc_share_table[idx].v.i = value;
+  }
+  tc_share_unlock();
+  return idx >= 0;
+}
+// false when the key does not exist, is not an integer or the table was busy for 50 ms (then *value is left alone)
+bool TinyCShareGetInt(const char *key, int32_t *value) {
+  if (!key || !*key || !value || !tc_share_try_lock_ms(50)) { return false; }
+  bool ok = false;
+  int idx = tc_share_find(key);
+  if (idx >= 0 && tc_share_table[idx].type == TC_SHARE_TYPE_INT) { *value = tc_share_table[idx].v.i; ok = true; }
+  tc_share_unlock();
+  return ok;
+}
+#endif
+
+// Create the folders in front of the file name of `path` ("/module/x.tcb" -> "/module"); nothing to do for a top-level file.
+static void tc_make_parent_dirs(const char *path) {
+#ifdef USE_UFILESYS
+  if (!ufsp) { return; }
+  char tmp[TC_FILENAME_MAX];
+  strlcpy(tmp, path, sizeof(tmp));
+  for (char *q = tmp + 1; *q; q++) {
+    if (*q == '/') {
+      *q = '\0';
+      if (!ufsp->exists(tmp)) { ufsp->mkdir(tmp); }
+      *q = '/';
+    }
+  }
+#endif
+}
 
 static void HandleTinyCUploadDone(void) {
   if (Webserver->hasArg(F("api"))) { TCSendCORS("POST, OPTIONS"); }   // 16.11.2026: also on the 401, so the IDE can read it and ask for the password
@@ -3845,6 +4018,10 @@ static void HandleTinyCUploadDone(void) {
     // authoritative signal for this request.
     // (CORS headers already sent at the top of this function - 16.11.2026; twice would be rejected by the browser)
     if (Web.upload_error || !s || !s->loaded) {
+      if (tc_upload_dir_error) {
+        WSSendJSON_P(400, PSTR("{\"ok\":false,\"error\":\"bad dir (an absolute folder like /module: letters, digits, _ - . and /)\"}"));
+        return;
+      }
       if (tc_upload_name_error) {
         char json[160];
         snprintf_P(json, sizeof(json), PSTR("{\"ok\":false,\"error\":\"file name too long (at most %u characters including .tcb)\"}"),
@@ -3883,6 +4060,9 @@ static void HandleTinyCUploadDone(void) {
       "<fieldset><legend><b> Upload Result </b></legend>"
       "<p style='text-align:center;color:#f44'><b>&#x2718; Upload failed</b></p>"
       "</fieldset>"));
+    if (tc_upload_dir_error) {
+      WSContentSend_P(PSTR("<p style='text-align:center'>Folder refused: an absolute name like /module (letters, digits, _ - . and /).</p>"));
+    }
     if (tc_upload_name_error) {
       WSContentSend_P(PSTR("<p style='text-align:center'>File name too long: at most %d characters including .tcb.</p>"),
                       (int)(TC_FILENAME_MAX - 2));
@@ -4545,7 +4725,16 @@ static void HandleTinyCUpload(void) {
     // dropped the extension, two long names with the same start landed in the same file, and the persist file
     // could collide with the program. The client gets a clear 400 with the limit.
     tc_upload_name_error = false;
-    if (strlen(upload.filename.c_str()) + 1 >= sizeof(Tinyc->upload_filename)) {
+    tc_upload_dir_error = false;
+    String updir = Webserver->hasArg(F("dir")) ? Webserver->arg(F("dir")) : String("");
+    updir.trim();
+    if (updir.length() && !tc_upload_dir_valid(updir.c_str())) {
+      Web.upload_error = 1;
+      tc_upload_dir_error = true;
+      AddLog(LOG_LEVEL_INFO, PSTR("TCC: Upload refused: bad dir '%s'"), updir.c_str());
+      return;
+    }
+    if (strlen(upload.filename.c_str()) + updir.length() + 1 >= sizeof(Tinyc->upload_filename)) {
       Web.upload_error = 1;
       tc_upload_name_error = true;
       AddLog(LOG_LEVEL_ERROR, PSTR("TCC: Upload refused: file name %s is too long (%u characters, at most %u including the .tcb)"),
@@ -4556,7 +4745,7 @@ static void HandleTinyCUpload(void) {
     // Same list as the file ways on port 82/83 and /tc_api: a key or settings file must not be replaced by a program
     // uploaded under its name (the name is the one the sender chose).
     { char chk[sizeof(Tinyc->upload_filename) + 1];
-      snprintf_P(chk, sizeof(chk), PSTR("/%s"), upload.filename.c_str());
+      snprintf_P(chk, sizeof(chk), PSTR("%s/%s"), updir.c_str(), upload.filename.c_str());
       if (tc_ext_path_blocked(chk, false)) {
         Web.upload_error = 1;
         AddLog(LOG_LEVEL_INFO, PSTR("TCC: Upload refused (protected file): %s"), upload.filename.c_str());
@@ -4572,7 +4761,7 @@ static void HandleTinyCUpload(void) {
     Web.upload_error = 0;
 
     // Capture uploaded filename (prepend / for filesystem path)
-    snprintf(Tinyc->upload_filename, sizeof(Tinyc->upload_filename), "/%s", upload.filename.c_str());
+    snprintf(Tinyc->upload_filename, sizeof(Tinyc->upload_filename), "%s/%s", updir.c_str(), upload.filename.c_str());
 
     // Allocate slot if needed
     if (!Tinyc->slots[slot_num]) {
@@ -4816,6 +5005,7 @@ static void HandleTinyCUpload(void) {
 #ifdef USE_WEBCAM
           WcInterrupt(0);
 #endif
+          tc_make_parent_dirs(saveName);
           File f = ufsp->open(saveName, "w");
           if (f) {
             f.write(s->program, s->program_size);
@@ -4847,6 +5037,7 @@ static void HandleTinyCUpload(void) {
         // 35 KB failed, and the retry from file loaded the slot.
         if (err == TC_ERR_OUT_OF_MEMORY && ufsp) {
           const char *saveName = Tinyc->upload_filename[0] ? Tinyc->upload_filename : TC_FILE_NAME;
+          tc_make_parent_dirs(saveName);
           File f = ufsp->open(saveName, "w");
           bool written = false;
           if (f) {
@@ -8038,7 +8229,8 @@ static void tc_ul_handle(WiFiClient &client) {
 #ifdef USE_USB_HOST_MSC
   extern FS *usbfsp;
   extern FS *usb2fsp;
-  uint32_t free_kb = UfsInfo(1, (fsp == ffsp) ? 1 : ((fsp == usbfsp) ? 2 : ((fsp == usb2fsp) ? 3 : 0)));
+  extern FS *usb3fsp;
+  uint32_t free_kb = UfsInfo(1, (fsp == ffsp) ? 1 : ((fsp == usbfsp) ? 2 : ((fsp == usb2fsp) ? 3 : ((fsp == usb3fsp) ? 4 : 0))));
 #else
   uint32_t free_kb = UfsInfo(1, (fsp == ffsp) ? 1 : 0);
 #endif
